@@ -1,0 +1,220 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..72edc5a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -172,7 +172,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+@@ -195,8 +195,7 @@ print-gdbport:
+ 
+ QEMU_VERSION := $(shell $(QEMU) --version | head -n 1 | sed -E 's/^QEMU emulator version ([0-9]+\.[0-9]+)\..*/\1/')
+ check-qemu-version:
+-	@if [ "$(shell echo "$(QEMU_VERSION) >= $(MIN_QEMU_VERSION)" | bc)" -eq 0 ]; then \
+-		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
++	@if [ "$(shell echo "$(QEMU_VERSION) >= $(MIN_QEMU_VERSION)" | bc)" -eq 0 ]; then 		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
+ 		exit 1; \
+ 	fi
+ 
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..98029ab 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,9 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++   
++  p->tickets = 10;
++  p->rounds = 0;
+ 
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -266,6 +269,9 @@ kfork(void)
+   if ((np = allocproc()) == 0) {
+     return -1;
+   }
++  
++  np->tickets=p->tickets;
++  np->rounds = 0;
+ 
+   // Copy user memory from parent to child.
+   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+@@ -425,6 +431,18 @@ kwait(uint64 addr)
+ //  - swtch to start running that process.
+ //  - eventually that process transfers control
+ //    via swtch back to the scheduler.
++static uint rng_state = 123456789;
++
++static uint
++lottery_random(void)
++{
++  uint x = __sync_fetch_and_add(&rng_state, 1);
++  x ^= x << 13;
++  x ^= x >> 17;
++  x ^= x << 5;
++  return x;
++}
++
+ void
+ scheduler(void)
+ {
+@@ -433,39 +451,50 @@ scheduler(void)
+ 
+   c->proc = 0;
+   for (;;) {
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
+     intr_on();
+     intr_off();
+ 
++    int total_tickets = 0;
++
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if (p->state == RUNNABLE)
++        total_tickets += p->tickets;
++      release(&p->lock);
++    }
++
++    if (total_tickets == 0) {
++      asm volatile("wfi");
++      continue;
++    }
++
++    uint winning_ticket = lottery_random() % total_tickets + 1;
++    int cumulative = 0;
+     int found = 0;
++
+     for (p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if (p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Don't re-enable interrupts on release.
+-        mycpu()->intena = 0;
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
+-        found = 1;
++        cumulative += p->tickets;
++
++        if (cumulative >= winning_ticket) {
++          p->state = RUNNING;
++          p->rounds++;
++          c->proc = p;
++
++          swtch(&c->context, &p->context);
++
++          c->proc = 0;
++          found = 1;
++          release(&p->lock);
++          break;
++        }
+       }
+       release(&p->lock);
+     }
+-    if (found == 0) {
+-      // nothing to run; stop running on this core until an interrupt.
++
++    if (!found)
+       asm volatile("wfi");
+-    }
+   }
+ }
+ 
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..b622148 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -1,3 +1,4 @@
++#include "types.h"
+ // Saved registers for kernel context switches.
+ struct context {
+   uint64 ra;
+@@ -87,7 +88,9 @@ struct proc {
+   void *chan;           // If non-zero, sleeping on chan
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
+-  int pid;              // Process ID
++  int pid;
++  int tickets;
++  int rounds;              // Process ID
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..56639b6 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -92,6 +92,7 @@ extern uint64 sys_fstat(void);
+ extern uint64 sys_chdir(void);
+ extern uint64 sys_dup(void);
+ extern uint64 sys_getpid(void);
++extern uint64 sys_settickets(void);
+ extern uint64 sys_sbrk(void);
+ extern uint64 sys_pause(void);
+ extern uint64 sys_uptime(void);
+@@ -119,6 +120,7 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_chdir]   = sys_chdir,
+   [SYS_dup]     = sys_dup,
+   [SYS_getpid]  = sys_getpid,
++  [SYS_settickets] sys_settickets,
+   [SYS_sbrk]    = sys_sbrk,
+   [SYS_pause]   = sys_pause,
+   [SYS_uptime]  = sys_uptime,
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..948497a 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,4 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_settickets 23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..c961a18 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -110,3 +110,15 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++uint64
++sys_settickets(void)
++{
++  int n;
++  argint(0, &n);
++
++  if(n < 1)
++    return -1;
++
++  myproc()->tickets = n;
++  return 0;
++}
+diff --git a/user/user.h b/user/user.h
+index 29aad59..90ad490 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -21,6 +21,7 @@ int mkdir(const char *);
+ int chdir(const char *);
+ int dup(int);
+ int getpid(void);
++int settickets(int);
+ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);

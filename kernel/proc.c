@@ -124,6 +124,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+   
+  p->tickets = 10;
+  p->rounds = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -266,6 +269,9 @@ kfork(void)
   if ((np = allocproc()) == 0) {
     return -1;
   }
+  
+  np->tickets=p->tickets;
+  np->rounds = 0;
 
   // Copy user memory from parent to child.
   if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
@@ -425,6 +431,18 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+static uint rng_state = 123456789;
+
+static uint
+lottery_random(void)
+{
+  uint x = __sync_fetch_and_add(&rng_state, 1);
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  return x;
+}
+
 void
 scheduler(void)
 {
@@ -433,39 +451,50 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
+    int total_tickets = 0;
+
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE)
+        total_tickets += p->tickets;
+      release(&p->lock);
+    }
+
+    if (total_tickets == 0) {
+      asm volatile("wfi");
+      continue;
+    }
+
+    uint winning_ticket = lottery_random() % total_tickets + 1;
+    int cumulative = 0;
     int found = 0;
+
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+        cumulative += p->tickets;
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+        if (cumulative >= winning_ticket) {
+          p->state = RUNNING;
+          p->rounds++;
+          c->proc = p;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+          swtch(&c->context, &p->context);
+
+          c->proc = 0;
+          found = 1;
+          release(&p->lock);
+          break;
+        }
       }
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    if (!found)
       asm volatile("wfi");
-    }
   }
 }
 
