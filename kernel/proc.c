@@ -307,6 +307,7 @@ kfork(void)
   np->state = RUNNABLE;
   release(&np->lock);
 
+
   return pid;
 }
 
@@ -431,16 +432,31 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
-static uint rng_state = 123456789;
 
-static uint
-lottery_random(void)
+int
+do_rand(unsigned long *ctx)
 {
-  uint x = __sync_fetch_and_add(&rng_state, 1);
-  x ^= x << 13;
-  x ^= x >> 17;
-  x ^= x << 5;
+  long hi, lo, x;
+
+  x = (*ctx % 0x7ffffffe) + 1;
+  hi = x / 127773;
+  lo = x % 127773;
+  x = 16807 * lo - 2836 * hi;
+
+  if (x < 0)
+    x += 0x7fffffff;
+
+  x--;
+  *ctx = x;
   return x;
+}
+
+unsigned long rand_next = 1;
+
+int
+rand(void)
+{
+  return do_rand(&rand_next);
 }
 
 void
@@ -468,7 +484,7 @@ scheduler(void)
       continue;
     }
 
-    uint winning_ticket = lottery_random() % total_tickets + 1;
+    uint winning_ticket = rand() % total_tickets + 1;
     int cumulative = 0;
     int found = 0;
 
@@ -726,7 +742,7 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s rounds: %d", p->pid, state, p->name, p->rounds);
     printk("\n");
   }
 }
